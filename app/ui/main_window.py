@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-    QPlainTextEdit, QProgressBar, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QPlainTextEdit, QProgressBar, QScrollArea, QSpinBox, QVBoxLayout, QWidget, QCheckBox,
 )
 
 from app.core.project import Project
@@ -25,6 +26,8 @@ from app.core.auto_taz import generate_grid_taz, membership_path
 from app.core.od_from_wizard import build_wizard_od
 from app.core.taz_editor import TazEditorLauncher
 from app.ui.matrix_editor import MatrixEditorDialog
+from app.od_calibration.workflow import (CalibrationInput, calibrate, apply_to_project,
+                                          compare_networks)
 
 
 class PipelineWorker(QObject):
@@ -46,6 +49,28 @@ class PipelineWorker(QObject):
             self.failed.emit(str(exc) or repr(exc))
 
 
+class CalibrationWorker(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
+    log = Signal(str)
+
+    def __init__(self, func):
+        super().__init__()
+        self.func = func
+        self.cancel_event = threading.Event()
+
+    @Slot()
+    def run(self):
+        from app.od_calibration.method import register_cancel_event
+        register_cancel_event(self.cancel_event)
+        try:
+            self.finished.emit(self.func(self.log.emit))
+        except Exception as exc:
+            self.failed.emit(str(exc) or repr(exc))
+        finally:
+            register_cancel_event(None)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, project: Project, return_to_launcher=None):
         super().__init__()
@@ -55,6 +80,12 @@ class MainWindow(QMainWindow):
         self.worker: PipelineWorker | None = None
         self.last_result: PipelineResult | None = None
         self._busy = False
+        self._task_type = None
+        self._task_output = None
+        self._latest_calibration = None
+        last = self.project.get_setting('latest_calibration')
+        if last and (Path(last) / 'report.json').is_file():
+            self._latest_calibration = Path(last)
         self._build_ui()
         self._apply_style()
         self.refresh_status()
@@ -198,7 +229,65 @@ class MainWindow(QMainWindow):
         zones_layout.addLayout(od_buttons)
         section.addWidget(zones)
 
-        modeling = QGroupBox('3. Подготовка и запуск своей модели')
+        calibration = QGroupBox('3. Оценка OD по скоростям и проверка метода')
+        cl = QVBoxLayout(calibration)
+        gps_row = QHBoxLayout()
+        gps_row.addWidget(QLabel('GeoJSON/JSONL:'))
+        self.gps_field = QLineEdit(self.project.get_setting('gps_path'))
+        self.gps_field.setPlaceholderText('Выберите GPS-наблюдения Transport Web')
+        gps_row.addWidget(self.gps_field, 1)
+        self.gps_button = QPushButton('Выбрать…')
+        self.gps_button.clicked.connect(self.choose_gps)
+        gps_row.addWidget(self.gps_button)
+        cl.addLayout(gps_row)
+        options = QHBoxLayout()
+        options.addWidget(QLabel('Итераций SUMO:'))
+        self.iterations_spin = QSpinBox()
+        self.iterations_spin.setRange(2, 40)
+        self.iterations_spin.setValue(8)
+        options.addWidget(self.iterations_spin)
+        self.use_taz_checkbox = QCheckBox('Использовать TAZ проекта (если есть)')
+        self.use_taz_checkbox.setChecked(True)
+        options.addWidget(self.use_taz_checkbox)
+        self.prior_checkbox = QCheckBox('Матрица проекта — начальное приближение')
+        self.prior_checkbox.setChecked(False)
+        options.addWidget(self.prior_checkbox)
+        options.addStretch()
+        cl.addLayout(options)
+        actions_cal = QHBoxLayout()
+        self.calibrate_button = QPushButton('КАЛИБРОВАТЬ OD ПО GEOJSON')
+        self.calibrate_button.setObjectName('primary')
+        self.calibrate_button.clicked.connect(self.start_calibration)
+        actions_cal.addWidget(self.calibrate_button, 2)
+        self.benchmark_button = QPushButton('Контрольный тест с известной OD')
+        self.benchmark_button.clicked.connect(self.start_benchmark)
+        actions_cal.addWidget(self.benchmark_button, 2)
+        cl.addLayout(actions_cal)
+        extra = QHBoxLayout()
+        self.cancel_calibration_button = QPushButton('Остановить расчёт')
+        self.cancel_calibration_button.setEnabled(False)
+        self.cancel_calibration_button.clicked.connect(self.cancel_calibration)
+        extra.addWidget(self.cancel_calibration_button)
+        self.apply_calibration_button = QPushButton('Применить лучшую OD к проекту')
+        self.apply_calibration_button.clicked.connect(self.apply_calibration)
+        extra.addWidget(self.apply_calibration_button)
+        self.compare_button = QPushButton('Сравнить варианты сети (A/B/C/…)')
+        self.compare_button.clicked.connect(self.start_comparison)
+        extra.addWidget(self.compare_button)
+        extra.addStretch()
+        cl.addLayout(extra)
+        self.calibration_info = QLabel('После калибровки здесь появятся ошибка, покрытие дорог и лучшая итерация.')
+        self.calibration_info.setWordWrap(True)
+        self.calibration_info.setObjectName('subtitle')
+        cl.addWidget(self.calibration_info)
+        helptext = QLabel('Расчёты сохраняются отдельно в calibration_runs/. Они не изменяют текущую '
+                          'модель до нажатия «Применить». Контрольный тест не требует GeoJSON.')
+        helptext.setWordWrap(True)
+        helptext.setObjectName('subtitle')
+        cl.addWidget(helptext)
+        section.addWidget(calibration)
+
+        modeling = QGroupBox('4. Подготовка и запуск своей модели')
         ml = QVBoxLayout(modeling)
         actions = QHBoxLayout()
         self.prepare_button = QPushButton('ПОДГОТОВИТЬ МОДЕЛЬ')
@@ -317,6 +406,10 @@ class MainWindow(QMainWindow):
         self.prepare_button.setEnabled(bool(network) and self.project.taz.is_file()
                                        and self.project.matrix.is_file() and not self._busy)
         self.sumo_button.setEnabled(self._model_is_current() and not self._busy)
+        self.calibrate_button.setEnabled(bool(network) and not self._busy)
+        self.benchmark_button.setEnabled(bool(network) and not self._busy)
+        self.apply_calibration_button.setEnabled(bool(self._latest_calibration) and not self._busy)
+        self.compare_button.setEnabled(bool(network) and not self._busy)
 
     def _invalidate_model(self):
         self.last_result = None
@@ -641,6 +734,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, 'Не хватает данных', str(exc))
             return
         self._busy = True
+        self._task_type = None
         self._set_busy(True)
         self.last_result = None
         self.log_box.clear()
@@ -659,11 +753,167 @@ class MainWindow(QMainWindow):
         thread.finished.connect(self.thread_done)
         thread.start()
 
+    def choose_gps(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, 'GPS-наблюдения',
+            str(self.project.root),
+            'GeoJSON/JSONL (*.geojson *.json *.jsonl *.ndjson);;Все файлы (*)')
+        if paths:
+            joined = ';'.join(paths)
+            self.gps_field.setText(joined)
+            self.project.set_setting('gps_path', joined)
+
+    def _calibration_input(self, synthetic: bool, output: Path):
+        network = self._current_network()
+        paths = [Path(p.strip()) for p in self.gps_field.text().split(';') if p.strip()]
+        if not synthetic and (not paths or any(not p.is_file() for p in paths)):
+            raise ValueError('Выберите существующие GeoJSON/JSONL с исходными наблюдениями.')
+        gps_path = tuple(paths) if len(paths) > 1 else paths[0] if paths else None
+        taz = self.project.taz if self.use_taz_checkbox.isChecked() and self.project.taz.is_file() else None
+        prior = (self.project.matrix if self.prior_checkbox.isChecked() and self.project.matrix.is_file()
+                 and not synthetic else None)
+        osm = self.project.osm if self.project.osm.is_file() else None
+        return CalibrationInput(network=network, osm=osm, gps=gps_path,
+                                taz=taz, prior=prior, output=output,
+                                sumo_bin=Path(self.sumo_bin.text().strip()) if self.sumo_bin.text().strip() else None,
+                                iterations=self.iterations_spin.value(), synthetic_reference=synthetic)
+
+    def _unique_calibration_dir(self, prefix: str):
+        base = self.project.root / 'calibration_runs'
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        return base / f'{prefix}_{stamp}'
+
+    def _run_calibration(self, synthetic: bool):
+        if self._busy:
+            return
+        try:
+            output = self._unique_calibration_dir('control' if synthetic else 'gps')
+            settings = self._calibration_input(synthetic, output)
+            self._start_background('benchmark' if synthetic else 'calibration', output,
+                                   lambda log: calibrate(settings, log))
+        except Exception as exc:
+            QMessageBox.warning(self, 'Не удалось начать расчёт', str(exc))
+
+    def start_calibration(self):
+        self._run_calibration(False)
+
+    def start_benchmark(self):
+        self._run_calibration(True)
+
+    def start_comparison(self):
+        if self._busy:
+            return
+        try:
+            network = self._current_network()
+            alternatives, _ = QFileDialog.getOpenFileNames(
+                self, 'Выберите дополнительные сети того же участка', str(self.project.root),
+                'Дорожная сеть или OSM (*.net.xml *.net.xml.gz *.osm *.osm.gz *.xml);;Все файлы (*)')
+            if not alternatives:
+                return
+            if self._latest_calibration and (self._latest_calibration/'trips.trips.xml').is_file():
+                trips = self._latest_calibration/'trips.trips.xml'
+            else:
+                trips = self.project.root/'trips.trips.xml'
+            if not trips.is_file():
+                raise ValueError('Сначала подготовьте модель или выполните калибровку.')
+            output = self._unique_calibration_dir('comparison')
+            sumo = Path(self.sumo_bin.text().strip()) if self.sumo_bin.text().strip() else None
+            self._start_background('comparison', output,
+                lambda log: compare_networks(network, [Path(p) for p in alternatives], trips, output, sumo, log))
+        except Exception as exc:
+            QMessageBox.warning(self, 'Не удалось сравнить сети', str(exc))
+
+    def cancel_calibration(self):
+        if isinstance(self.worker, CalibrationWorker):
+            self.worker.cancel_event.set()
+            self.cancel_calibration_button.setEnabled(False)
+            self.append_log('Запрошена остановка текущего SUMO-процесса…')
+
+    def _start_background(self, task: str, output: Path, func):
+        self._busy = True
+        self._task_type = task
+        self._task_output = output
+        self._set_busy(True)
+        self.log_box.clear()
+        self.append_log('Запущена задача: ' + task)
+        thread = QThread(self)
+        worker = CalibrationWorker(func)
+        self.worker_thread, self.worker = thread, worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.log.connect(self.append_log)
+        worker.finished.connect(self.on_calibration_finished)
+        worker.failed.connect(self.on_calibration_failed)
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(self.thread_done)
+        thread.start()
+
+    @Slot(object)
+    def on_calibration_finished(self, result):
+        output = self._task_output
+        if self._task_type == 'comparison':
+            variants = result['variants']
+            lines = ['Сравнение готово. Поездки одинаковые; маршруты пересчитаны.']
+            lines.extend(f'{v["variant"]}: завершено {v["completed"]}, '
+                         f'средняя длительность {v["mean_duration_s"]} с.' for v in variants)
+            message = '\n'.join(lines) + '\nФайлы: ' + str(output)
+        else:
+            if self._task_type == 'calibration':
+                self._latest_calibration = output
+                self.project.set_setting('latest_calibration', str(output))
+            message = (f'Выбрана итерация {result["best_iteration"]} из {result["runs"]}. '
+                       f'Ошибка {result["best_speed_mae_kmh"]} км/ч; '
+                       f'покрытие {result["best_covered_observed_edges"]}/{result["observed_roads"]}. '
+                       f'Матрица: {output / "matrix_taz.xml"}')
+            if result.get('benchmark'):
+                message += ('\nКонтрольная разница OD (L1): '
+                            f'{result["benchmark"].get("od_l1_difference")}.')
+        self.calibration_info.setText(message)
+        self.append_log(message)
+        QMessageBox.information(self, 'Расчёт завершён', message)
+
+    @Slot(str)
+    def on_calibration_failed(self, error):
+        self.append_log('ОШИБКА КАЛИБРОВКИ: ' + error)
+        if 'остановлен пользователем' in error:
+            QMessageBox.information(self, 'Расчёт остановлен', error)
+        else:
+            QMessageBox.critical(self, 'Ошибка расчёта', error)
+
+    def apply_calibration(self):
+        if self._busy:
+            return
+        folder = self._latest_calibration
+        if folder is None or not (folder/'report.json').is_file():
+            QMessageBox.warning(self, 'Нет результатов', 'Сначала выполните калибровку.')
+            return
+        choice = QMessageBox.question(self, 'Применить матрицу?',
+            'Перенести оценочную OD-матрицу и TAZ в текущий проект? Существующие файлы '
+            'будут скопированы в резервную папку, а маршруты потребуется подготовить заново.',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if choice != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            apply_to_project(folder, self.project, self.append_log)
+            self._invalidate_model()
+            self.refresh_status()
+            QMessageBox.information(self, 'Матрица применена',
+                'Теперь откройте OD-матрицу или нажмите «ПОДГОТОВИТЬ МОДЕЛЬ».')
+        except Exception as exc:
+            QMessageBox.critical(self, 'Ошибка применения', str(exc))
+
     def _set_busy(self, busy: bool):
         self.progress.setVisible(busy)
+        self.cancel_calibration_button.setEnabled(busy and self._task_type in
+                                                 ('benchmark', 'calibration', 'comparison'))
         controls = [self.back_button, self.open_network_button, self.auto_taz_button, self.import_taz_button,
                     self.edit_taz_button, self.matrix_editor_button, self.prepare_button,
-                    self.sumo_button, self.sumo_bin, self.sumo_bin_button]
+                    self.sumo_button, self.sumo_bin, self.sumo_bin_button,
+                    self.gps_field, self.gps_button, self.calibrate_button, self.benchmark_button,
+                    self.apply_calibration_button, self.compare_button, self.prior_checkbox,
+                    self.use_taz_checkbox, self.iterations_spin]
         if self.project.mode == 'osm':
             controls += [self.select_osm_button, self.export_network_button, self.practice_button]
         else:

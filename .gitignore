@@ -1,7 +1,13 @@
 sample_data
-./venv
+/.venv
 /__pycache__
 /app/__pycache__
 /app/core/__pycache__
 /app/ui/__pycache__
+/app/od_calibration/__pycache__
 tests
+*.py[cod]
+*.pyo
+calibration_runs/
+build/
+dist/
